@@ -701,7 +701,9 @@ let acceptedTotals = {};
 let retiros        = {};
 // true sólo cuando el usuario cargó un OT existente con 🔍
 let otCargadaDeDB  = false;
-let _cargandoOT    = false; // flag para evitar que onchange resetee filas durante carga de OT
+let _cargandoOT    = false;
+let laborIdEditando = null; // laborId de la OT cargada con 🔍 (para actualizar solo esa)
+let maestroListo   = null; // promesa de carga del maestro // flag para evitar que onchange resetee filas durante carga de OT
 
 // ── TRANSPORTE ────────────────────────────────────────────────
 function jsonpScript(url) {
@@ -789,11 +791,25 @@ async function cargarMaestro() {
 
 function resetEstado() { filas = []; envaseSize = {}; acceptedTotals = {}; retiros = {}; }
 
-function onClienteChange() {
-  if (_cargandoOT) return; // durante carga de OT no resetear
+function poblarCampos() {
   const c = getClienteActual();
   document.getElementById('campo').innerHTML = '<option value="">Seleccionar…</option>' +
     (c ? c.campos.map(cp => `<option value="${escapeHtml(cp.campo)}">${escapeHtml(cp.campo)}</option>`).join('') : '');
+}
+// Elige un valor en un <select>; si no existe en la lista (ej. campo mal escrito o cliente
+// dado de baja en el maestro), lo agrega para no perder el dato al modificar la OT.
+function setSelectValor(id, valor) {
+  const sel = document.getElementById(id);
+  if (!valor) return;
+  if (![...sel.options].some(o => o.value === valor)) {
+    const o = document.createElement('option'); o.value = valor; o.textContent = valor + ' (no está en el maestro)';
+    sel.appendChild(o);
+  }
+  sel.value = valor;
+}
+function onClienteChange() {
+  if (_cargandoOT) return; // durante carga de OT no resetear
+  poblarCampos();
   resetEstado(); renderLotes(); renderResumenProductos();
 }
 function onCampoChange() { renderLotes(); }
@@ -1237,6 +1253,28 @@ async function confirmar() {
 
   btn.disabled = true; msg.textContent = '';
 
+  // OT nueva: si el número ya existe en la base (otro usuario/dispositivo lo usó), buscar el siguiente libre
+  if (ot && !otCargadaDeDB) {
+    try {
+      let candidato = ot, intentos = 0;
+      while (intentos < 20) {
+        const chk = await jsonp(SHEETS_URL+'?action=buscarPorOT&ot='+encodeURIComponent(candidato));
+        if (!chk.ok || !(chk.labores||[]).length) break;
+        const m = candidato.match(/^(\d{8})(\d+)$/);
+        if (!m) { msg.textContent='⚠️ La OT '+candidato+' ya existe. Cargala con 🔍 para modificarla o usá otro número.'; msg.className='msg err'; btn.disabled=false; return; }
+        candidato = m[1] + (parseInt(m[2],10)+1); intentos++;
+      }
+      if (candidato !== ot) {
+        document.getElementById('ot').value = candidato;
+        const m = candidato.match(/^(\d{8})(\d+)$/);
+        if (m) { try { localStorage.setItem('ot_counter_'+m[1], m[2]); } catch(e){} }
+        btn.disabled = false;
+        msg.textContent='ℹ️ La OT '+ot+' ya estaba usada. Se cambió a '+candidato+'. Apretá Confirmar de nuevo.'; msg.className='msg';
+        return;
+      }
+    } catch(e) { /* si falla la verificación, sigue igual */ }
+  }
+
   try {
     const conf     = CAMPOS_POR_TIPO[tipo];
     const mapaOrig = calcularMapaProductos();
@@ -1524,7 +1562,7 @@ async function confirmar() {
       planilla: cliente+' - '+campoLabel, ot, cliente, campo: campoLabel, lotes: lotesPayload });
     // Si el OT fue cargado desde la DB (🔍), actualizar; si es nuevo (auto-generado), guardar
     const url = (ot && otCargadaDeDB)
-      ? SHEETS_URL+'?action=actualizarLaborAuth&token='+encodeURIComponent(staffToken)+'&ot='+encodeURIComponent(ot)+'&payload='+encodeURIComponent(payload)
+      ? SHEETS_URL+'?action=actualizarLaborAuth&token='+encodeURIComponent(staffToken)+'&ot='+encodeURIComponent(ot)+'&laborId='+encodeURIComponent(laborIdEditando||'')+'&payload='+encodeURIComponent(payload)
       : SHEETS_URL+'?action=guardarLaborAuth&token='+encodeURIComponent(staffToken)+'&payload='+encodeURIComponent(payload);
     const res = await jsonp(url);
     if (!res.ok) {
@@ -1564,6 +1602,7 @@ async function confirmar() {
     }
     msg.textContent = msgFinal;
 
+    otCargadaDeDB = false; laborIdEditando = null;
     resetEstado(); renderLotes(); renderResumenProductos();
   } catch (err) {
     msg.textContent='⚠️ Error: '+err.message; msg.className='msg err';
@@ -1572,6 +1611,7 @@ async function confirmar() {
 
 // ── OT ────────────────────────────────────────────────────────
 document.getElementById('ot').addEventListener('keydown', e => { if(e.key==='Enter') buscarOT(); });
+document.getElementById('ot').addEventListener('input', () => { otCargadaDeDB = false; laborIdEditando = null; });
 
 async function buscarOT() {
   const ot  = document.getElementById('ot').value.trim();
@@ -1585,7 +1625,15 @@ async function buscarOT() {
     const data = await jsonp(SHEETS_URL+'?action=buscarPorOT&ot='+encodeURIComponent(ot));
     if (data.ok) {
       const lista = data.labores || (data.labor ? [data.labor] : null);
-      if (lista && lista.length) labor = lista[0];
+      if (lista && lista.length === 1) labor = lista[0];
+      else if (lista && lista.length > 1) {
+        // Hay más de una labor con el mismo N° de OT: que el usuario elija cuál modificar
+        const opciones = lista.map((l, i) => `${i+1}) ${l.fecha} — ${l.tipo} — ${l.cliente} / ${l.campo} — cargó ${l.cargadoPor||'?'}`).join('\n');
+        const r = prompt('Hay ' + lista.length + ' labores con la OT ' + ot + '. ¿Cuál querés modificar? (número)\n\n' + opciones, '1');
+        const idx = parseInt(r, 10) - 1;
+        if (isNaN(idx) || !lista[idx]) { msg.textContent = 'Carga de OT cancelada.'; msg.className = 'msg'; return; }
+        labor = lista[idx];
+      }
     }
 
     // 2. Fallback: buscar en localStorage (registros guardados antes del nuevo sistema)
@@ -1604,6 +1652,9 @@ async function buscarOT() {
       msg.textContent='No se encontró la OT '+ot+'. Se creará como nueva al confirmar.'; msg.className='msg'; return;
     }
 
+    // Esperar a que el maestro (clientes/campos) esté cargado
+    if (maestroListo) await maestroListo;
+
     // Bloquear onClienteChange/onTipoChange para que no limpien filas
     _cargandoOT = true;
 
@@ -1613,11 +1664,12 @@ async function buscarOT() {
     if (labor.tipo)          { document.getElementById('tipo').value = labor.tipo; onTipoChange(); }
     const d0 = (labor.lotes&&labor.lotes[0]&&labor.lotes[0].detalle)||{};
     if (d0.tipoAplicacion) { const el=document.getElementById('tipoAplicacion'); if(el)el.value=d0.tipoAplicacion; }
-    if (labor.cliente) { document.getElementById('cliente').value=labor.cliente; onClienteChange(); }
+    if (labor.cliente) { setSelectValor('cliente', labor.cliente); }
+    poblarCampos(); // antes no se ejecutaba porque onClienteChange() corta con _cargandoOT
     // pc: primer campo individual válido (evitar strings combinados "A + B + C")
     const laborCampoBase = (labor.campo||'').includes(' + ') ? '' : (labor.campo||'');
     const pc = (labor.lotes&&labor.lotes[0]&&labor.lotes[0].campo)||laborCampoBase||'';
-    if (pc) document.getElementById('campo').value=pc;
+    if (pc) setSelectValor('campo', pc);
 
     // Reconstruir filas con TODOS los lotes y sus productos
     filas = [];
@@ -1643,6 +1695,7 @@ async function buscarOT() {
     renderLotes();
     renderResumenProductos();
     otCargadaDeDB = true;
+    laborIdEditando = labor.laborId || null;
     msg.textContent='✅ OT '+ot+' cargada — modificá lo que necesites y confirmá para actualizarla.'; msg.className='msg ok';
   } catch(err) {
     _cargandoOT = false;
@@ -1663,7 +1716,7 @@ function sugerirOTSiVacia() { if(!document.getElementById('ot').value.trim()) su
 // ── INIT ──────────────────────────────────────────────────────
 document.getElementById('fecha').value = new Date().toISOString().split('T')[0];
 actualizarDatalist();
-cargarMaestro();
+maestroListo = cargarMaestro();
 sugerirOT();
 // Cargar stock inicial desde el servidor (en segundo plano)
 refreshStockCache().then(() => { renderResumenProductos(); });
